@@ -1,0 +1,288 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// gitops-demo-app · Jenkins CI Pipeline
+//
+// Stages (in order):
+//   1. Checkout       — pull code, derive image tag from git SHA
+//   2. Test           — unit tests, integration tests, coverage gate, linting (parallel)
+//   3. Security Scan  — Trivy filesystem scan, Snyk dep audit, secrets detection (parallel)
+//   4. Docker Build   — multi-stage build, tagged with git SHA
+//   5. Sign & Push    — cosign sign image, push to Amazon ECR
+//
+// Any stage failure aborts the pipeline immediately.
+// The image is never built if tests fail.
+// The image is never pushed if scanning finds critical vulnerabilities.
+// ─────────────────────────────────────────────────────────────────────────────
+
+pipeline {
+
+  agent {
+    // Jenkins agent runs as a pod on EKS.
+    // IRSA (IAM Roles for Service Accounts) grants ECR push permission.
+    // No static AWS credentials anywhere.
+    kubernetes {
+      yaml """
+        apiVersion: v1
+        kind: Pod
+        spec:
+          serviceAccountName: jenkins-agent
+          containers:
+          - name: python
+            image: python:3.11-slim
+            command: [cat]
+            tty: true
+            resources:
+              requests:
+                cpu: 500m
+                memory: 512Mi
+              limits:
+                cpu: 1
+                memory: 1Gi
+          - name: docker
+            image: docker:24-dind
+            securityContext:
+              privileged: true
+            env:
+            - name: DOCKER_TLS_CERTDIR
+              value: ""
+      """
+    }
+  }
+
+  environment {
+    ECR_REGISTRY   = credentials('ecr-registry-url')   // stored in Jenkins — not hardcoded
+    AWS_REGION     = 'ap-southest-2'
+    APP_NAME       = 'gitops-demo-app'
+    SLACK_CHANNEL  = '#deployments'
+  }
+
+  options {
+    // Keep last 10 builds for audit trail — older builds are cleaned up automatically
+    buildDiscarder(logRotator(numToKeepStr: '10'))
+    // Abort if the entire pipeline takes longer than 20 minutes
+    timeout(time: 20, unit: 'MINUTES')
+    // Do not allow concurrent builds on the same branch — prevents race conditions
+    disableConcurrentBuilds()
+  }
+
+  stages {
+
+    // ── Stage 1: Checkout ─────────────────────────────────────────────────────
+    stage('Checkout') {
+      steps {
+        checkout scm
+        script {
+          // Tag image with the short git SHA — ties every running container
+          // directly back to the exact commit that produced it.
+          // 'latest' is never used — it is ambiguous and unauditable.
+          env.GIT_SHA      = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
+          env.IMAGE_TAG    = env.GIT_SHA
+          env.IMAGE_NAME   = "${ECR_REGISTRY}/${APP_NAME}:${env.IMAGE_TAG}"
+          env.CACHE_IMAGE  = "${ECR_REGISTRY}/${APP_NAME}:cache"
+
+          echo "Building image: ${env.IMAGE_NAME}"
+        }
+      }
+    }
+
+    // ── Stage 2: Test ─────────────────────────────────────────────────────────
+    // Unit tests, integration tests, and linting run in parallel.
+    // Parallel execution keeps the pipeline fast without skipping any checks.
+    // A slow pipeline gets worked around — developers batch commits or push less.
+    // That outcome is worse than the problem parallelism solves.
+    stage('Test') {
+      parallel {
+
+        stage('Unit Tests') {
+          steps {
+            container('python') {
+              sh '''
+                pip install -r requirements-dev.txt -q
+                pytest tests/unit/ \
+                  --cov=app \
+                  --cov-report=xml:coverage.xml \
+                  --cov-fail-under=80 \
+                  -v
+              '''
+            }
+          }
+          post {
+            always {
+              // Archive coverage report regardless of outcome — available for audit
+              archiveArtifacts artifacts: 'coverage.xml', allowEmptyArchive: true
+            }
+          }
+        }
+
+        stage('Integration Tests') {
+          steps {
+            container('python') {
+              sh '''
+                pip install -r requirements-dev.txt -q
+                pytest tests/integration/ -v
+              '''
+            }
+          }
+        }
+
+        stage('Lint') {
+          steps {
+            container('python') {
+              sh '''
+                pip install flake8 flake8-bugbear -q
+                flake8 app/ --max-line-length=100 --extend-ignore=E203
+              '''
+            }
+          }
+        }
+
+      }
+    }
+
+    // ── Stage 3: Security Scan ────────────────────────────────────────────────
+    // Two scanners run in parallel deliberately — Trivy and Snyk maintain
+    // different CVE databases. Running both reduces the chance of a known
+    // vulnerability slipping through a gap in either database alone.
+    // This is defense in depth applied to the software supply chain.
+    stage('Security Scan') {
+      parallel {
+
+        stage('Trivy — Filesystem Scan') {
+          steps {
+            container('python') {
+              sh '''
+                # Scan filesystem and dependencies before the image is even built.
+                # CRITICAL severity findings fail the pipeline hard.
+                # HIGH severity findings are reported but do not block — reviewed separately.
+                trivy fs . \
+                  --exit-code 1 \
+                  --severity CRITICAL \
+                  --format json \
+                  --output trivy-report.json \
+                  --ignorefile .trivyignore
+              '''
+            }
+          }
+          post {
+            always {
+              archiveArtifacts artifacts: 'trivy-report.json', allowEmptyArchive: true
+            }
+          }
+        }
+
+        stage('Snyk — Dependency Audit') {
+          steps {
+            container('python') {
+              withCredentials([string(credentialsId: 'snyk-token', variable: 'SNYK_TOKEN')]) {
+                sh '''
+                  snyk auth $SNYK_TOKEN
+                  snyk test \
+                    --file=requirements.txt \
+                    --severity-threshold=high \
+                    --json > snyk-report.json || true
+                  # Exit code from snyk is checked separately to allow report archival
+                  snyk test --file=requirements.txt --severity-threshold=critical
+                '''
+              }
+            }
+          }
+          post {
+            always {
+              archiveArtifacts artifacts: 'snyk-report.json', allowEmptyArchive: true
+            }
+          }
+        }
+
+        stage('Secrets Detection') {
+          steps {
+            container('python') {
+              sh '''
+                pip install detect-secrets -q
+                # Fail if any new secrets are detected that are not in the baseline.
+                # The baseline tracks known false positives with justification comments.
+                detect-secrets scan --baseline .secrets.baseline
+                detect-secrets audit .secrets.baseline --report
+              '''
+            }
+          }
+        }
+
+      }
+    }
+
+    // ── Stage 4: Docker Build ─────────────────────────────────────────────────
+    stage('Docker Build') {
+      steps {
+        container('docker') {
+          sh '''
+            # Pull the cache image first — only changed layers are rebuilt.
+            # Without this, every pipeline run rebuilds every layer from scratch.
+            docker pull ${CACHE_IMAGE} || true
+
+            docker build \
+              --cache-from ${CACHE_IMAGE} \
+              --build-arg BUILDKIT_INLINE_CACHE=1 \
+              --build-arg GIT_SHA=${GIT_SHA} \
+              --build-arg APP_VERSION=1.0.${BUILD_NUMBER} \
+              --build-arg APP_ENV=production \
+              -t ${IMAGE_NAME} \
+              -t ${CACHE_IMAGE} \
+              .
+          '''
+        }
+      }
+    }
+
+    // ── Stage 5: Sign & Push ──────────────────────────────────────────────────
+    stage('Sign & Push') {
+      steps {
+        container('docker') {
+          sh '''
+            # Authenticate to ECR via IRSA — no static AWS credentials.
+            # The Jenkins agent pod has an IAM role bound via IRSA that grants
+            # ecr:GetAuthorizationToken and ecr:BatchCheckLayerAvailability.
+            aws ecr get-login-password --region ${AWS_REGION} \
+              | docker login --username AWS --password-stdin ${ECR_REGISTRY}
+
+            # Push the application image and the updated cache image
+            docker push ${IMAGE_NAME}
+            docker push ${CACHE_IMAGE}
+
+            # Sign the image with Cosign.
+            # The signing key lives in HashiCorp Vault — retrieved at runtime.
+            # The signature is stored in ECR alongside the image.
+            # ArgoCD admission policy verifies this signature at deploy time —
+            # an unsigned image is rejected by the cluster regardless of what
+            # the manifest says.
+            cosign sign --key hashivault://cosign ${IMAGE_NAME}
+
+            echo "Image signed and pushed: ${IMAGE_NAME}"
+          '''
+        }
+      }
+    }
+
+  }
+
+  // ── Post-pipeline notifications ───────────────────────────────────────────
+  post {
+    success {
+      slackSend(
+        channel: env.SLACK_CHANNEL,
+        color: 'good',
+        message: "✅ *CI PASSED* | `${APP_NAME}:${env.IMAGE_TAG}` pushed to ECR\nBranch: `${GIT_BRANCH}` | <${BUILD_URL}|Build #${BUILD_NUMBER}>"
+      )
+    }
+    failure {
+      slackSend(
+        channel: env.SLACK_CHANNEL,
+        color: 'danger',
+        message: "❌ *CI FAILED* | `${APP_NAME}` | Branch: `${GIT_BRANCH}`\nStage: ${STAGE_NAME} | <${BUILD_URL}|Build #${BUILD_NUMBER}>"
+      )
+    }
+    always {
+      // Clean workspace after every build — prevents disk accumulation on the agent pod
+      cleanWs()
+    }
+  }
+
+}
